@@ -22,6 +22,7 @@ use crate::index::reader::io_stats::Trace;
 use crate::index::segment_component::SegmentComponentReader;
 use crate::index::writer::index::SerialIndexWriter;
 use crate::index::writer::segment_component::{SegmentComponentWriter, SharedCheckpoint};
+use crate::index::xmin;
 use crate::postgres::buffile::{self, TempFileOwner};
 use crate::postgres::customscan::mpp::run_on_main_thread;
 use crate::postgres::heap::{
@@ -31,7 +32,7 @@ use crate::postgres::rel::PgSearchRelation;
 use crate::postgres::storage::MAX_BUFFERS_TO_EXTEND_BY;
 use crate::postgres::storage::block::{
     CTID_MAP_EXT, FileEntry, MVCCEntry, STATS_EXT, SegmentFileDetails, SegmentMetaEntry,
-    SegmentMetaEntryContent, SegmentMetaEntryImmutable, SegmentMetaEntryMutable,
+    SegmentMetaEntryContent, SegmentMetaEntryImmutable, SegmentMetaEntryMutable, XMIN_EXT,
     bm25_max_free_space,
 };
 use crate::postgres::storage::buffer::{BufferManager, PinnedBuffer};
@@ -639,6 +640,13 @@ impl MVCCDirectory {
             .unwrap_or(false)
     }
 
+    pub fn has_xmin(&self, id: &SegmentId) -> bool {
+        matches!(
+            self.all_entries.lock().get(id),
+            Some(LoadedSegmentMetaEntry::Persisted { entry, .. }) if entry.xmin.is_some()
+        )
+    }
+
     /// Whether a mutable segment's in-memory index has been built. `None` for a persisted
     /// segment or an unknown id.
     #[cfg(any(test, feature = "pg_test"))]
@@ -789,10 +797,10 @@ impl MVCCDirectory {
                 }))
             }
             LoadedSegmentMetaEntry::Memory { .. } => {
-                // Mutable segments have neither plugin component; avoid materializing them for a probe.
+                // Mutable segments lack these files. Avoid materializing them for a probe.
                 if matches!(
                     path.extension().and_then(|ext| ext.to_str()),
-                    Some(STATS_EXT | CTID_MAP_EXT)
+                    Some(STATS_EXT | CTID_MAP_EXT | XMIN_EXT)
                 ) {
                     return Err(TantivyError::OpenDirectoryError(
                         OpenDirectoryError::DoesNotExist(path.to_path_buf()),
@@ -1145,22 +1153,6 @@ impl Directory for MVCCDirectory {
             !self.auxiliary,
             "auxiliary segments publish through their own catalog"
         );
-        let mut file_entries = HashMap::default();
-        let payload = if let Some(payload) = payload.downcast_mut::<HashMap<PathBuf, FileEntry>>() {
-            payload
-        } else {
-            for (path, file) in self.new_files.lock().iter() {
-                file_entries.insert(
-                    path.clone(),
-                    FileEntry {
-                        starting_block: file.entry.starting_block,
-                        total_bytes: file.total_bytes.load(Ordering::Relaxed),
-                    },
-                );
-            }
-            &mut file_entries
-        };
-
         // Save Schema and IndexSettings if this is the first time
         save_schema(&self.indexrel, &meta.schema)
             .map_err(|err| tantivy::TantivyError::SchemaError(err.to_string()))?;
@@ -1176,7 +1168,7 @@ impl Directory for MVCCDirectory {
         // Only publication retires indexed content. Lazy reads and abandoned merges must
         // not cancel standby snapshots, and a multi-segment merge needs just one record.
         let retained_ids: HashSet<_> = meta.segments.iter().map(|segment| segment.id()).collect();
-        let (horizon, deferred_ctids) = {
+        let (horizon, mut deferred_ctids) = {
             let entries = self.all_entries.lock();
             let materialized = previous_meta
                 .segments
@@ -1207,14 +1199,38 @@ impl Directory for MVCCDirectory {
                 .collect::<Vec<_>>();
             (horizon, deferred_ctids)
         };
+        let mut meta = Cow::Borrowed(meta);
+        let provisional = xmin::prepare(
+            self,
+            &mut meta,
+            previous_meta,
+            &retained_ids,
+            &mut deferred_ctids,
+        )?;
+        let mut file_entries = HashMap::default();
+        let payload = if let Some(payload) = payload.downcast_mut::<HashMap<PathBuf, FileEntry>>() {
+            payload
+        } else {
+            for (path, file) in self.new_files.lock().iter() {
+                file_entries.insert(
+                    path.clone(),
+                    FileEntry {
+                        starting_block: file.entry.starting_block,
+                        total_bytes: file.total_bytes.load(Ordering::Relaxed),
+                    },
+                );
+            }
+            &mut file_entries
+        };
         unsafe {
             crate::postgres::storage::log_snapshot_conflict(&self.indexrel, horizon);
             save_new_metas(
                 &self.indexrel,
-                meta,
+                &meta,
                 previous_meta,
                 payload,
                 &deferred_ctids,
+                provisional,
             )
             .map_err(|err| tantivy::TantivyError::InternalError(err.to_string()))?;
         }
