@@ -33,13 +33,14 @@ use pgrx::pg_sys::{self, BlockNumber, CommandId, FullTransactionId};
 use pgrx::{PgMemoryContexts, check_for_interrupts};
 use segment::XmaxIndex;
 use std::cell::OnceCell;
-use std::iter;
 use std::slice;
 use tantivy::index::SegmentId;
 
+mod batch;
 mod cache;
 mod segment;
 mod visibility;
+pub use batch::register;
 pub use visibility::{Outcome, Visibility, committed_xid, outcome};
 
 const PENDING_PER_PAGE: usize = bm25_max_free_space() / size_of::<Pending>();
@@ -109,14 +110,14 @@ pub fn enable(index: &PgSearchRelation) {
 
 pub fn retire(index: &PgSearchRelation, ctid: u64, xid: FullTransactionId, cid: CommandId) {
     let snapshot_xid = unsafe { pg_sys::GetTopFullTransactionId().value };
-    append(
+    batch::record(
         index,
-        iter::once(Pending {
+        Pending {
             ctid,
             xmax: xid.value,
             snapshot_xid,
             cmax: cid,
-        }),
+        },
     );
 }
 
@@ -169,6 +170,7 @@ struct Directory<'a> {
 
 impl<'a> Directory<'a> {
     fn read(index: &'a PgSearchRelation) -> Option<Self> {
+        batch::drain();
         let meta = MetaPage::open(index);
         let block = meta.visibility_root()?;
         let guard = meta.page_lock(block, pg_sys::AccessShareLock as _, false)?;
