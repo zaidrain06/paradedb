@@ -65,6 +65,7 @@ pub unsafe fn save_new_metas(
     new_meta: &IndexMeta,
     prev_meta: &IndexMeta,
     directory_entries: &mut HashMap<PathBuf, FileEntry>,
+    remote_ctids: &HashMap<SegmentId, FileEntry>,
     deferred_ctids: &[u64],
     provisional: bool,
 ) -> Result<()> {
@@ -176,6 +177,7 @@ pub unsafe fn save_new_metas(
                         .remove(&SegmentComponent::Custom(XMIN_EXT.to_string()))
                         .map(|e| e.0),
                     provisional,
+                    remote_ctids: remote_ctids.get(id).copied(),
                 },
             );
 
