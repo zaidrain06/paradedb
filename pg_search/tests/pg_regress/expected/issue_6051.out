@@ -254,7 +254,7 @@ SELECT count(*) FROM (
     WHERE discarded_at IS NULL AND amt_78 @@@ pdb.range(numrange(-20500, -20300))
 ) s
 WHERE NOT (amt_78 >= -20500 AND amt_78 < -20300);
-WARNING:  Aggregate Scan not used: query does not imply the partial index predicate. To disable this warning: SET paradedb.planner_warnings = 'off' (table: amounts)
+WARNING:  Aggregate Scan not used: index "amounts_idx" is a partial index with WHERE (discarded_at IS NULL). The WHERE clause of this query does not imply (discarded_at IS NULL), so the index may be missing rows that the query needs. Recreate the index without its WHERE clause as shown in the HINT. (table: amounts)
  count 
 -------
      0
